@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        release: [ "15.1", "14.5" ]
+        release: [ "15.0", "14.4" ]
     steps:
       - uses: actions/checkout@v6
       - uses: vmactions/freebsd-vm@v1
@@ -41,9 +41,6 @@ jobs:
           prepare: |
             ./scripts/test.sh deps
           run: |
-            # make sure we have /dev/fd for fds > 2 for our process_t test suite
-            mount -t fdescfs null /dev/fd
-            #
             ./scripts/test.sh
       - if: ${{ failure() }}
         uses: actions/upload-artifact@v6
