@@ -733,25 +733,50 @@ static bool add_auth_cfg_cert(private_android_service_t *this,
 	return TRUE;
 }
 
-static proposal_t *parse_proposal(private_android_service_t *this,
-								  protocol_id_t proto, char *opt)
+/**
+ * Add one or more proposals from the given setting to the IKE or ESP config.
+ * Multiple proposals may be specified as a comma-separated list (e.g. a
+ * post-quantum proposal followed by a classical one, so pre-RFC-9370 gateways
+ * still match the classical proposal). Returns TRUE if at least one valid
+ * proposal was added.
+ */
+static bool add_string_proposals(private_android_service_t *this,
+								 protocol_id_t proto, char *opt,
+								 ike_cfg_t *ike_cfg, child_cfg_t *child_cfg)
 {
-	proposal_t *proposal = NULL;
-	char *prop;
+	enumerator_t *enumerator;
+	proposal_t *proposal;
+	char *props, *token;
+	bool added = FALSE;
 
-	prop = this->settings->get_str(this->settings, opt, NULL);
-	if (!prop || !strlen(prop))
+	props = this->settings->get_str(this->settings, opt, NULL);
+	if (!props || !strlen(props))
 	{
-		return NULL;
+		return FALSE;
 	}
 
-	proposal = proposal_create_from_string(proto, prop);
-	if (!proposal)
+	enumerator = enumerator_create_token(props, ",", " ");
+	while (enumerator->enumerate(enumerator, &token))
 	{
-		DBG1(DBG_CFG, "invalid %N proposal '%s', falling back to defaults",
-			 protocol_id_names, proto, prop);
+		proposal = proposal_create_from_string(proto, token);
+		if (!proposal)
+		{
+			DBG1(DBG_CFG, "invalid %N proposal '%s', skipped",
+				 protocol_id_names, proto, token);
+			continue;
+		}
+		if (ike_cfg)
+		{
+			ike_cfg->add_proposal(ike_cfg, proposal);
+		}
+		else
+		{
+			child_cfg->add_proposal(child_cfg, proposal);
+		}
+		added = TRUE;
 	}
-	return proposal;
+	enumerator->destroy(enumerator);
+	return added;
 }
 
 static job_requeue_t initiate(private_android_service_t *this)
@@ -761,7 +786,6 @@ static job_requeue_t initiate(private_android_service_t *this)
 	peer_cfg_t *peer_cfg;
 	child_cfg_t *child_cfg;
 	traffic_selector_t *ts;
-	proposal_t *proposal;
 	ike_sa_t *ike_sa;
 	auth_cfg_t *auth;
 	ike_cfg_create_t ike = {
@@ -803,12 +827,8 @@ static job_requeue_t initiate(private_android_service_t *this)
 	ike.no_certreq = !this->settings->get_bool(this->settings,
 											   "connection.certreq", TRUE);
 	ike_cfg = ike_cfg_create(&ike);
-	proposal = parse_proposal(this, PROTO_IKE, "connection.ike_proposal");
-	if (proposal)
-	{
-		ike_cfg->add_proposal(ike_cfg, proposal);
-	}
-	else
+	if (!add_string_proposals(this, PROTO_IKE, "connection.ike_proposal",
+							  ike_cfg, NULL))
 	{
 		ike_cfg->add_proposal(ike_cfg, proposal_create_default(PROTO_IKE));
 		ike_cfg->add_proposal(ike_cfg, proposal_create_default_aead(PROTO_IKE));
@@ -863,12 +883,8 @@ static job_requeue_t initiate(private_android_service_t *this)
 	peer_cfg->add_auth_cfg(peer_cfg, auth, FALSE);
 
 	child_cfg = child_cfg_create("android", &child);
-	proposal = parse_proposal(this, PROTO_ESP, "connection.esp_proposal");
-	if (proposal)
-	{
-		child_cfg->add_proposal(child_cfg, proposal);
-	}
-	else
+	if (!add_string_proposals(this, PROTO_ESP, "connection.esp_proposal",
+							  NULL, child_cfg))
 	{	/* create ESP proposals with and without DH groups, let responder decide
 		 * if PFS is used */
 		child_cfg->add_proposal(child_cfg, proposal_create_from_string(PROTO_ESP,
