@@ -108,13 +108,35 @@ charonservice_t *charonservice;
 extern void (*dbg)(debug_t group, level_t level, char *fmt, ...);
 
 /**
+ * Runtime toggle for forwarding charon logs to Android logcat, defined in the
+ * android_log plugin.  Hidden (FALSE) by default; controlled from Java via
+ * CharonVpnService.enableIKELogs().
+ */
+extern bool android_logcat_enabled;
+
+/**
+ * Runtime log level (verbosity) shared with the android_log plugin.  Controlled
+ * from Java via CharonVpnService.setIKELogLevel(); gates the dbg_android() hook
+ * below in addition to the bus logger.
+ */
+extern int android_logcat_level;
+
+/**
+ * Set the runtime log level and re-register the bus logger, defined in the
+ * android_log plugin (android_log_logger.c).
+ */
+extern void android_log_logger_set_level(int level);
+
+/**
  * Logging hook for library logs, using android specific logging
  */
 static void dbg_android(debug_t group, level_t level, char *fmt, ...)
 {
 	va_list args;
 
-	if (level <= ANDROID_DEBUG_LEVEL)
+	/* tunnel logs are hidden by default; only forward to Android logcat when
+	 * enabled at runtime from Java and within the current verbosity level */
+	if (android_logcat_enabled && level <= android_logcat_level)
 	{
 		char sgroup[16], buffer[8192];
 		char *current = buffer, *next;
@@ -130,10 +152,8 @@ static void dbg_android(debug_t group, level_t level, char *fmt, ...)
 			{
 				*(next++) = '\0';
 			}
-			/* tunnel logs suppressed: do not forward charon library
-			 * debug output to Android logcat */
-//			__android_log_print(ANDROID_LOG_INFO, "charon", "00[%s] %s\n",
-//								sgroup, current);
+			__android_log_print(ANDROID_LOG_INFO, "charon", "00[%s] %s\n",
+								sgroup, current);
 			current = next;
 		}
 	}
@@ -835,6 +855,48 @@ JNI_METHOD(CharonVpnService, getTrafficStatistics, jlongArray)
 		(*env)->SetLongArrayRegion(env, result, 0, 4, stats);
 	}
 	return result;
+}
+
+/**
+ * Enable forwarding of charon IKE/tunnel log messages to the Android logcat.
+ *
+ * Tunnel logs are hidden by default.  Calling this restores logcat output for
+ * both the library debug hook (dbg_android) and the IKE/tunnel bus logger.  The
+ * flag lives in native memory for the lifetime of the charon process and is
+ * reset to hidden each time the process starts, so Java should call this during
+ * service startup if logs need to be visible across connections.
+ */
+JNI_METHOD(CharonVpnService, enableIKELogs, void)
+{
+	android_logcat_enabled = TRUE;
+}
+
+/**
+ * Set the charon log verbosity (debugging only).
+ *
+ * Accepts a strongSwan log level and applies it to both Android log sinks at
+ * runtime, re-registering the bus logger so the change takes effect for
+ * subsequent messages.  Logs must also be enabled via enableIKELogs() to be
+ * visible.  The level is clamped to the valid LEVEL_SILENT..LEVEL_PRIVATE range.
+ *
+ * Levels: -1 silent, 0 audit, 1 ctrl (default), 2 diag, 3 raw, 4 private.
+ * Level 4 (private) can expose key material and must never be used in
+ * production builds.
+ */
+JNI_METHOD(CharonVpnService, setIKELogLevel, void,
+	jint level)
+{
+	int clamped = level;
+
+	if (clamped < LEVEL_SILENT)
+	{
+		clamped = LEVEL_SILENT;
+	}
+	else if (clamped > LEVEL_PRIVATE)
+	{
+		clamped = LEVEL_PRIVATE;
+	}
+	android_log_logger_set_level(clamped);
 }
 
 /**

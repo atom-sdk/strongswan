@@ -820,6 +820,33 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 	public native void initiate(String config);
 
 	/**
+	 * Enable forwarding of native charon IKE/tunnel log messages to the Android
+	 * logcat (tag "charon"), provided by libandroidbridge.so.
+	 *
+	 * Tunnel logs are hidden by default.  Calling this makes them visible in
+	 * logcat.  The setting lives in native memory for the lifetime of the charon
+	 * process and is reset to hidden each time the process starts, so call this
+	 * during service startup if logs need to be visible across connections.
+	 */
+	public native void enableIKELogs();
+
+	/**
+	 * Set the charon log verbosity (debugging only), provided by
+	 * libandroidbridge.so.
+	 *
+	 * Applies to both native log sinks at runtime; logs must also be enabled via
+	 * {@link #enableIKELogs()} to be visible in logcat.  The level is clamped to
+	 * the valid range (-1..4) natively.
+	 *
+	 * Levels: -1 silent, 0 audit, 1 ctrl (default), 2 diag, 3 raw, 4 private.
+	 * Level 4 (private) can expose key material and must never be used in
+	 * production builds.
+	 *
+	 * @param level strongSwan log level to apply
+	 */
+	public native void setIKELogLevel(int level);
+
+	/**
 	 * Retrieve the IPsec tunnel traffic counters, provided by
 	 * libandroidbridge.so.
 	 *

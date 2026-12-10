@@ -35,19 +35,66 @@ Verified: all 16 64-bit `.so` files report `LOAD align = 0x4000`; `zipalign -c -
 on the APK passes; app runs on a 16 KB-page emulator (`getconf PAGE_SIZE` = 16384)
 with every strongSwan native library loaded and no crashes.
 
-### 2. Hide tunnel logs (no charon output to Android logcat)
-Both native log sinks that write to the logcat `"charon"` tag were silenced:
-- **`app/src/main/jni/libandroidbridge/charonservice.c`** — `dbg_android()`:
-  commented out the `__android_log_print(...)` call. This suppresses the early
-  `00[...]` library/daemon bootstrap messages.
-- **`src/libcharon/plugins/android_log/android_log_logger.c`** — `log_()`:
-  commented out both `__android_log_print(...)` calls (loop control preserved).
-  This suppresses the actual IKE/tunnel operational logs
-  (`07[IKE]`, `13[NET]`, `09[ENC]`, peer IPs, traffic selectors, NAT-T, rekeying).
+### 2. Tunnel logs hidden by default, toggleable from Java (debug only)
+charon writes to the logcat `"charon"` tag through **two** independent sinks: the
+early library/daemon hook `dbg_android()` (`00[...]` bootstrap lines) and the
+`android-log` plugin's bus logger `log_()` (the bulk of IKE/tunnel operational logs —
+`07[IKE]`, `13[NET]`, `09[ENC]`, peer IPs, traffic selectors, NAT-T, rekeying).
 
-> Note: silencing only `charonservice.c` (as an initial attempt did) hides just the
-> `00[...]` bootstrap lines — the bulk of tunnel logs flow through the `android-log`
-> plugin, hence the second change is required for full suppression.
+> Note: silencing only `charonservice.c` hides just the `00[...]` bootstrap lines —
+> the bulk of tunnel logs flow through the `android-log` plugin, so both sinks must be
+> gated for full control.
+
+Both sinks are now gated on **shared runtime globals** (defined in the `android-log`
+plugin, referenced by `charonservice.c` — the dependency direction libandroidbridge →
+libcharon is respected). Logs are **hidden by default**; Java turns them on only when
+needed. No rebuild is required to toggle logging after this one build.
+
+- **`android_logcat_enabled`** (`bool`, default `FALSE`) — master on/off gate checked
+  before every `__android_log_print()` in both `dbg_android()` and `log_()`.
+- **`android_logcat_level`** (`int`, default `LEVEL_CTRL` = 1) — shared verbosity. The
+  plugin's `get_level()` returns it, and `dbg_android()` gates on
+  `level <= android_logcat_level`.
+
+Java API on `CharonVpnService` (JNI methods in `charonservice.c`):
+
+| Method | Effect |
+|--------|--------|
+| `void enableIKELogs()` | Sets `android_logcat_enabled = TRUE`. Logs appear in logcat. |
+| `void setIKELogLevel(int level)` | Clamps to `LEVEL_SILENT..LEVEL_PRIVATE` (−1..4), updates `android_logcat_level`, then **re-registers the bus logger** so the new verbosity takes effect for subsequent messages. |
+
+```java
+charonVpnService.enableIKELogs();     // show native logs (default: hidden)
+charonVpnService.setIKELogLevel(2);   // diag verbosity — shows why handshakes fail
+```
+
+Log levels: `-1` silent · `0` audit · **`1` ctrl (default)** · `2` diag · `3` raw ·
+`4` private. **Level 4 can expose key material — debug builds only, never production.**
+
+**How the runtime level change propagates (important):** the bus
+(`src/libcharon/bus/bus.c`) caches a per-group max level across all loggers, read from
+`logger->get_level()` at registration time — it is *not* a live reference. So
+`setIKELogLevel()` calls `android_log_logger_set_level()`, which updates the shared
+level and then re-invokes `charon->bus->add_logger(charon->bus, &logger->logger)` on
+the **same logger pointer**. `add_logger` first unregisters the stale entry (by
+pointer) and then re-reads `get_level()` for every group — this is idempotent and is
+the exact mechanism strongSwan's own `charon->set_level()` (`daemon.c`, used by the
+stroke `loglevel` command) uses. The single logger instance is remembered in a
+file-static `singleton` pointer (set in `android_log_logger_create()`, cleared in
+`destroy()`).
+
+> **Safety / non-regression:** these changes only affect the logging sinks, which are
+> pure side-effects — charon's SA/crypto/protocol logic never depends on whether a log
+> line is emitted. Defaults reproduce the "logs hidden" behavior. The globals and JNI
+> methods are Android-only (compiled solely into the `android-log` plugin and
+> libandroidbridge); no other platform or strongSwan component is touched. The separate
+> on-disk file logger (`charon.filelog.android.*`, configured in `set_options()` via
+> `ANDROID_DEBUG_LEVEL`) is independent and unchanged.
+>
+> **Runtime-scope caveat:** the flag and level live in native memory for the lifetime
+> of the charon process and reset to hidden / level 1 on each process start. To keep
+> logs visible across connections, call `enableIKELogs()` (and `setIKELogLevel()` if
+> needed) during service startup.
 
 ### 3. Expose IPsec tunnel traffic counters to Java (JNI bridge)
 - **`app/src/main/jni/libandroidbridge/charonservice.c`** — new JNI method
@@ -122,9 +169,10 @@ classical proposal — one profile, no per-server logic.
 | File | Change |
 |------|--------|
 | `app/build.gradle` | NDK → 28.2.13676358 |
-| `app/src/main/jni/libandroidbridge/charonservice.c` | hide bootstrap logs + `getTrafficStatistics` JNI method |
-| `src/libcharon/plugins/android_log/android_log_logger.c` | hide IKE/tunnel logs |
-| `app/src/main/java/.../logic/CharonVpnService.java` | traffic-stats native method + `TrafficStats` API |
+| `app/src/main/jni/libandroidbridge/charonservice.c` | runtime log gate in `dbg_android()` + `enableIKELogs()` / `setIKELogLevel()` / `getTrafficStatistics()` JNI methods |
+| `src/libcharon/plugins/android_log/android_log_logger.c` | runtime log gate + shared `android_logcat_enabled`/`android_logcat_level` globals + `android_log_logger_set_level()` (re-registers the bus logger) |
+| `src/libcharon/plugins/android_log/android_log_logger.h` | declares `android_log_logger_set_level()` |
+| `app/src/main/java/.../logic/CharonVpnService.java` | `enableIKELogs()` / `setIKELogLevel(int)` native methods + traffic-stats native method + `TrafficStats` API |
 | `app/src/main/jni/libandroidbridge/backend/android_service.c` | comma-separated multi-proposal support for IKE/ESP |
 
 ---
