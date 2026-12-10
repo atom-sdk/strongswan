@@ -23,7 +23,28 @@
 #include <daemon.h>
 #include <threading/mutex.h>
 
+/**
+ * Runtime toggle controlling whether charon log messages are forwarded to the
+ * Android logcat.  Defaults to FALSE so tunnel logs stay hidden; it is flipped
+ * from Java via CharonVpnService.enableIKELogs() (see charonservice.c, which
+ * also gates its own dbg_android() hook on this flag).
+ */
+bool android_logcat_enabled = FALSE;
+
+/**
+ * Runtime log level (verbosity) shared by both Android log sinks.  Defaults to
+ * LEVEL_CTRL (1) and is changed from Java via CharonVpnService.setIKELogLevel()
+ * through android_log_logger_set_level() below.
+ */
+int android_logcat_level = LEVEL_CTRL;
+
 typedef struct private_android_log_logger_t private_android_log_logger_t;
+
+/**
+ * Single registered logger instance, used to re-register with the bus when the
+ * log level changes at runtime (set in android_log_logger_create()).
+ */
+static private_android_log_logger_t *singleton = NULL;
 
 /**
  * Private data of an android_log_logger_t object
@@ -60,12 +81,22 @@ METHOD(logger_t, log_, void,
 		next = strchr(current, '\n');
 		if (next == NULL)
 		{
-			__android_log_print(prio, "charon", "%.2d[%s] %s\n",
-								thread, sgroup, current);
+			/* tunnel logs are hidden by default; only forward to Android
+			 * logcat when enabled at runtime from Java */
+			if (android_logcat_enabled)
+			{
+				__android_log_print(prio, "charon", "%.2d[%s] %s\n",
+									thread, sgroup, current);
+			}
 			break;
 		}
-		__android_log_print(prio, "charon", "%.2d[%s] %.*s\n",
-							thread, sgroup, (int)(next - current), current);
+		/* tunnel logs are hidden by default; only forward to Android logcat
+		 * when enabled at runtime from Java */
+		if (android_logcat_enabled)
+		{
+			__android_log_print(prio, "charon", "%.2d[%s] %.*s\n",
+								thread, sgroup, (int)(next - current), current);
+		}
 		current = next + 1;
 	}
 	this->mutex->unlock(this->mutex);
@@ -74,12 +105,29 @@ METHOD(logger_t, log_, void,
 METHOD(logger_t, get_level, level_t,
 	private_android_log_logger_t *this, debug_t group)
 {
-	return this->level;
+	return android_logcat_level;
+}
+
+/**
+ * Described in header.
+ */
+void android_log_logger_set_level(int level)
+{
+	android_logcat_level = level;
+	if (singleton)
+	{	/* re-register the same logger pointer so the bus re-reads get_level()
+		 * and recomputes its cached per-group max levels (see bus_t::add_logger) */
+		charon->bus->add_logger(charon->bus, &singleton->public.logger);
+	}
 }
 
 METHOD(android_log_logger_t, destroy, void,
 	private_android_log_logger_t *this)
 {
+	if (singleton == this)
+	{
+		singleton = NULL;
+	}
 	this->mutex->destroy(this->mutex);
 	free(this);
 }
@@ -103,6 +151,11 @@ android_log_logger_t *android_log_logger_create()
 		.level = lib->settings->get_int(lib->settings,
 								"%s.plugins.android_log.loglevel", 1, lib->ns),
 	);
+
+	/* seed the runtime level from the configured value and remember the
+	 * instance so android_log_logger_set_level() can re-register it */
+	android_logcat_level = this->level;
+	singleton = this;
 
 	return &this->public;
 }

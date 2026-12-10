@@ -50,4 +50,16 @@ struct android_log_logger_t {
  */
 android_log_logger_t *android_log_logger_create();
 
+/**
+ * Set the runtime log level (verbosity) and re-register the logger with the bus
+ * so the new level takes effect immediately for subsequent messages.
+ *
+ * Intended to be driven from Java via CharonVpnService.setIKELogLevel().  Safe
+ * to call after the android-log plugin has been loaded; a no-op (bar updating
+ * the shared level) if no logger instance has been created yet.
+ *
+ * @param level		new log level (LEVEL_SILENT..LEVEL_PRIVATE, i.e. -1..4)
+ */
+void android_log_logger_set_level(int level);
+
 #endif /** ANDROID_LOG_LOGGER_H_ @}*/

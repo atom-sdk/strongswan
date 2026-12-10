@@ -820,6 +820,105 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 	public native void initiate(String config);
 
 	/**
+	 * Enable forwarding of native charon IKE/tunnel log messages to the Android
+	 * logcat (tag "charon"), provided by libandroidbridge.so.
+	 *
+	 * Tunnel logs are hidden by default.  Calling this makes them visible in
+	 * logcat.  The setting lives in native memory for the lifetime of the charon
+	 * process and is reset to hidden each time the process starts, so call this
+	 * during service startup if logs need to be visible across connections.
+	 */
+	public native void enableIKELogs();
+
+	/**
+	 * Set the charon log verbosity (debugging only), provided by
+	 * libandroidbridge.so.
+	 *
+	 * Applies to both native log sinks at runtime; logs must also be enabled via
+	 * {@link #enableIKELogs()} to be visible in logcat.  The level is clamped to
+	 * the valid range (-1..4) natively.
+	 *
+	 * Levels: -1 silent, 0 audit, 1 ctrl (default), 2 diag, 3 raw, 4 private.
+	 * Level 4 (private) can expose key material and must never be used in
+	 * production builds.
+	 *
+	 * @param level strongSwan log level to apply
+	 */
+	public native void setIKELogLevel(int level);
+
+	/**
+	 * Retrieve the IPsec tunnel traffic counters, provided by
+	 * libandroidbridge.so.
+	 *
+	 * The returned array is aggregated over all active CHILD_SAs and contains,
+	 * in order, the number of received bytes, transmitted bytes, received
+	 * packets and transmitted packets.  Returns an array of four zeros while no
+	 * tunnel is established.
+	 *
+	 * @return long[]{rxBytes, txBytes, rxPackets, txPackets}, or null on error
+	 */
+	public native long[] getTrafficStatistics();
+
+	/**
+	 * Immutable snapshot of the IPsec tunnel traffic counters.
+	 */
+	public static class TrafficStats
+	{
+		private final long mRxBytes;
+		private final long mTxBytes;
+		private final long mRxPackets;
+		private final long mTxPackets;
+
+		public TrafficStats(long rxBytes, long txBytes, long rxPackets, long txPackets)
+		{
+			mRxBytes = rxBytes;
+			mTxBytes = txBytes;
+			mRxPackets = rxPackets;
+			mTxPackets = txPackets;
+		}
+
+		/** Bytes received (decrypted) through the tunnel. */
+		public long getRxBytes()
+		{
+			return mRxBytes;
+		}
+
+		/** Bytes transmitted (encrypted) through the tunnel. */
+		public long getTxBytes()
+		{
+			return mTxBytes;
+		}
+
+		/** Packets received (decrypted) through the tunnel. */
+		public long getRxPackets()
+		{
+			return mRxPackets;
+		}
+
+		/** Packets transmitted (encrypted) through the tunnel. */
+		public long getTxPackets()
+		{
+			return mTxPackets;
+		}
+	}
+
+	/**
+	 * Convenience wrapper around {@link #getTrafficStatistics()} returning a
+	 * typed, immutable snapshot.
+	 *
+	 * @return current tunnel traffic counters (all zero if no tunnel is up)
+	 */
+	public TrafficStats getTunnelTraffic()
+	{
+		long[] stats = getTrafficStatistics();
+		if (stats == null || stats.length < 4)
+		{
+			return new TrafficStats(0, 0, 0, 0);
+		}
+		return new TrafficStats(stats[0], stats[1], stats[2], stats[3]);
+	}
+
+	/**
 	 * Adapter for VpnService.Builder which is used to access it safely via JNI.
 	 * There is a corresponding C object to access it from native code.
 	 */

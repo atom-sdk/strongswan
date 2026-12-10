@@ -108,13 +108,35 @@ charonservice_t *charonservice;
 extern void (*dbg)(debug_t group, level_t level, char *fmt, ...);
 
 /**
+ * Runtime toggle for forwarding charon logs to Android logcat, defined in the
+ * android_log plugin.  Hidden (FALSE) by default; controlled from Java via
+ * CharonVpnService.enableIKELogs().
+ */
+extern bool android_logcat_enabled;
+
+/**
+ * Runtime log level (verbosity) shared with the android_log plugin.  Controlled
+ * from Java via CharonVpnService.setIKELogLevel(); gates the dbg_android() hook
+ * below in addition to the bus logger.
+ */
+extern int android_logcat_level;
+
+/**
+ * Set the runtime log level and re-register the bus logger, defined in the
+ * android_log plugin (android_log_logger.c).
+ */
+extern void android_log_logger_set_level(int level);
+
+/**
  * Logging hook for library logs, using android specific logging
  */
 static void dbg_android(debug_t group, level_t level, char *fmt, ...)
 {
 	va_list args;
 
-	if (level <= ANDROID_DEBUG_LEVEL)
+	/* tunnel logs are hidden by default; only forward to Android logcat when
+	 * enabled at runtime from Java and within the current verbosity level */
+	if (android_logcat_enabled && level <= android_logcat_level)
 	{
 		char sgroup[16], buffer[8192];
 		char *current = buffer, *next;
@@ -783,6 +805,98 @@ JNI_METHOD(CharonVpnService, initiate, void,
 	free(config);
 
 	initiate(settings);
+}
+
+/**
+ * Collect the IPsec tunnel traffic counters of all active CHILD_SAs.
+ *
+ * Returns a long[] with {received bytes, transmitted bytes, received packets,
+ * transmitted packets} aggregated over all CHILD_SAs, or NULL if the array
+ * could not be allocated.  The values are cumulative since the SAs were
+ * installed and reset when the tunnel is re-established.
+ */
+JNI_METHOD(CharonVpnService, getTrafficStatistics, jlongArray)
+{
+	enumerator_t *ikes, *children;
+	ike_sa_t *ike_sa;
+	child_sa_t *child_sa;
+	uint64_t bytes, packets;
+	uint64_t rx_bytes = 0, tx_bytes = 0, rx_packets = 0, tx_packets = 0;
+	jlongArray result;
+	jlong stats[4];
+
+	ikes = charon->controller->create_ike_sa_enumerator(charon->controller,
+														 FALSE);
+	while (ikes->enumerate(ikes, &ike_sa))
+	{
+		children = ike_sa->create_child_sa_enumerator(ike_sa);
+		while (children->enumerate(children, (void**)&child_sa))
+		{	/* inbound SA accounts for received (decrypted) traffic, the
+			 * outbound SA for transmitted (encrypted) traffic */
+			child_sa->get_usestats(child_sa, TRUE, NULL, &bytes, &packets);
+			rx_bytes += bytes;
+			rx_packets += packets;
+			child_sa->get_usestats(child_sa, FALSE, NULL, &bytes, &packets);
+			tx_bytes += bytes;
+			tx_packets += packets;
+		}
+		children->destroy(children);
+	}
+	ikes->destroy(ikes);
+
+	stats[0] = rx_bytes;
+	stats[1] = tx_bytes;
+	stats[2] = rx_packets;
+	stats[3] = tx_packets;
+
+	result = (*env)->NewLongArray(env, 4);
+	if (result)
+	{
+		(*env)->SetLongArrayRegion(env, result, 0, 4, stats);
+	}
+	return result;
+}
+
+/**
+ * Enable forwarding of charon IKE/tunnel log messages to the Android logcat.
+ *
+ * Tunnel logs are hidden by default.  Calling this restores logcat output for
+ * both the library debug hook (dbg_android) and the IKE/tunnel bus logger.  The
+ * flag lives in native memory for the lifetime of the charon process and is
+ * reset to hidden each time the process starts, so Java should call this during
+ * service startup if logs need to be visible across connections.
+ */
+JNI_METHOD(CharonVpnService, enableIKELogs, void)
+{
+	android_logcat_enabled = TRUE;
+}
+
+/**
+ * Set the charon log verbosity (debugging only).
+ *
+ * Accepts a strongSwan log level and applies it to both Android log sinks at
+ * runtime, re-registering the bus logger so the change takes effect for
+ * subsequent messages.  Logs must also be enabled via enableIKELogs() to be
+ * visible.  The level is clamped to the valid LEVEL_SILENT..LEVEL_PRIVATE range.
+ *
+ * Levels: -1 silent, 0 audit, 1 ctrl (default), 2 diag, 3 raw, 4 private.
+ * Level 4 (private) can expose key material and must never be used in
+ * production builds.
+ */
+JNI_METHOD(CharonVpnService, setIKELogLevel, void,
+	jint level)
+{
+	int clamped = level;
+
+	if (clamped < LEVEL_SILENT)
+	{
+		clamped = LEVEL_SILENT;
+	}
+	else if (clamped > LEVEL_PRIVATE)
+	{
+		clamped = LEVEL_PRIVATE;
+	}
+	android_log_logger_set_level(clamped);
 }
 
 /**
